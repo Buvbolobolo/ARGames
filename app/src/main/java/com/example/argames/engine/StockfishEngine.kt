@@ -408,6 +408,10 @@ class StockfishEngine(context: Context) : Closeable {
         )
     }
 
+     /**
+     * настройка сложности и проверка состояния.
+     */
+
     private fun setDifficultyLocked(difficulty: Difficulty) {
 
         require(difficulty.skillLevel in 0..20) {
