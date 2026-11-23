@@ -36,7 +36,7 @@ class ChessBoardNode(
     flipForBlack: Boolean
 ) : Node(eng) {
 
-    /** Узлы фигур по клеткам. На следующих этапах будем их двигать. */
+    /** Узлы фигур по клеткам, чтобы потом их дваигать*/
     val pieceNodes = mutableMapOf<Square, Node>()
 
     // Сохраняем движок и материалы.
@@ -56,7 +56,7 @@ class ChessBoardNode(
     // Временные объекты: осколки и вспышки.
     private val temporaryNodes = mutableSetOf<Node>()
 
-    // Номер поколения нужен, чтобы отменённые анимации
+    // Номер поколения нужен, чтобы отменённые анимации 
 // не продолжали создавать объекты после сброса доски.
     private var animationGeneration = 0
 
