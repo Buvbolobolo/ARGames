@@ -26,6 +26,20 @@ import io.github.sceneview.math.Scale
 import kotlin.random.Random
 
 import com.example.argames.game.PlayerColor
+
+import io.github.sceneview.loaders.ModelLoader
+import kotlinx.coroutines.CoroutineScope
+
+import android.util.Log
+import io.github.sceneview.node.ModelNode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+import kotlin.math.atan2
+import kotlin.math.abs
+import kotlin.math.sqrt
 /**
  * 3D-доска с фигурами. Локальные оси:
  *  +X: от поля a к полю h, +Z: к игроку (белые стоят на +Z), +Y: вверх.
@@ -33,6 +47,8 @@ import com.example.argames.game.PlayerColor
 class ChessBoardNode(
     eng: Engine,
     materialLoader: MaterialLoader,
+    private val modelLoader: ModelLoader,
+    private val coroutineScope: CoroutineScope,
     flipForBlack: Boolean
 ) : Node(eng) {
 
@@ -43,6 +59,11 @@ class ChessBoardNode(
     // Они понадобятся при создании новой фигуры после превращения пешки.
     private val boardEngine = eng
     private val boardMaterials = BoardMaterials(materialLoader)
+
+    // Загрузка и хранение Blender-модели доски.
+    private var boardLoadJob: Job? = null
+    private var boardModelNode: ModelNode? = null
+    private var isDestroyed = false
 
     // Зелёные маркеры доступных ходов.
     private val legalMoveMarkers = mutableMapOf<Square, CylinderNode>()
@@ -68,7 +89,7 @@ class ChessBoardNode(
         private set
 
     init {
-        buildBoard(eng, boardMaterials)
+        buildBoard()
         spawnPieces(eng, boardMaterials)
 
         // Маркеры доступных ходов из предыдущего этапа.
@@ -80,39 +101,100 @@ class ChessBoardNode(
         }
     }
 
-    private fun buildBoard(eng: Engine, mats: BoardMaterials) {
-        val cell = BoardDimensions.CELL
+    private fun buildBoard() {
 
-        // Деревянное основание и рамка
-        addChildNode(
-            CubeNode(
-                engine = eng,
-                size = Size(BoardDimensions.BOARD_SIZE + 0.04f, FRAME_HEIGHT, BoardDimensions.BOARD_SIZE + 0.04f),
-                center = Position(0f, 0f, 0f),
-                materialInstance = mats.frame
-            ).apply { position = Position(0f, FRAME_HEIGHT / 2f, 0f) }
-        )
+        boardLoadJob = coroutineScope.launch {
 
-        // 64 клетки. Клетка a1 тёмная.
-        for (file in 0..7) {
-            for (rank in 0..7) {
-                val material = if ((file + rank) % 2 == 0) mats.darkSquare else mats.lightSquare
-                val c = squareCenter(Square(file, rank))
-                addChildNode(
-                    CubeNode(
-                        engine = eng,
-                        size = Size(cell, SQUARE_HEIGHT, cell),
-                        center = Position(0f, 0f, 0f),
-                        materialInstance = material
-                    ).apply { position = Position(c.x, FRAME_HEIGHT, c.z) }
+            try {
+                val assetPath = "models/board.glb"
+
+                // Загружаем Blender-доску.
+                val instance = modelLoader.loadModelInstance(assetPath)
+                    ?: throw IllegalStateException(
+                        "Не удалось загрузить модель доски: $assetPath"
+                    )
+
+                val loadedNode = ModelNode(
+                    modelInstance = instance,
+                    autoAnimate = false
                 )
+
+                // Доска могла быть удалена во время загрузки.
+                if (isDestroyed || !isActive) {
+                    modelLoader.destroyModel(loadedNode.model)
+                    return@launch
+                }
+
+                // Получаем реальные размеры и центр модели.
+                val center = loadedNode.center
+                val extents = loadedNode.extents
+
+                val bottomY = center.y - extents.y / 2f
+                val topY = center.y + extents.y / 2f
+
+                // Отдельный корень позволяет масштабировать
+                // всю Blender-модель без изменения координат шахматной доски.
+                val boardRoot = Node(boardEngine).apply {
+                    scale = Scale(0.01f)
+                }
+
+                // Центрируем доску по X и Z.
+                // Нижнюю точку совмещаем с Y = 0.
+                loadedNode.position = Position(
+                    -center.x,
+                    -bottomY,
+                    -center.z
+                )
+
+                boardModelNode = loadedNode
+
+                // Сначала добавляем модель к корню.
+                boardRoot.addChildNode(loadedNode)
+
+                // Затем подключаем корень к шахматной доске.
+                addChildNode(boardRoot)
+
+                Log.i(
+                    "GlbChessBoard",
+                    """
+                Модель доски загружена: $assetPath
+                Renderable-узлов: ${loadedNode.renderableNodes.size}
+                Размеры модели: $extents
+                Центр модели: $center
+                Нижняя точка до коррекции: $bottomY
+                Верхняя точка до коррекции: $topY
+                Высота доски в метрах: ${extents.y * 0.01f}
+                Масштаб: ${boardRoot.scale}
+                Родитель подключён: ${boardRoot.parent === this@ChessBoardNode}
+                """.trimIndent()
+                )
+
+            } catch (error: CancellationException) {
+
+                throw error
+
+            } catch (error: Exception) {
+
+                if (!isDestroyed) {
+                    Log.e(
+                        "GlbChessBoard",
+                        "Ошибка загрузки Blender-доски",
+                        error
+                    )
+                }
             }
         }
     }
 
     private fun spawnPieces(eng: Engine, mats: BoardMaterials) {
         for ((square, piece) in startingPosition()) {
-            val node = PieceFactory.create(eng, piece, mats)
+            val node = PieceFactory.create(
+                engine = eng,
+                piece = piece,
+                mats = mats,
+                modelLoader = modelLoader,
+                coroutineScope = coroutineScope
+            )
             val c = squareCenter(square)
             node.position = Position(c.x, SURFACE_Y, c.z)
             // Чёрные смотрят в противоположную сторону (на белых)
@@ -294,31 +376,17 @@ class ChessBoardNode(
             move.to
         }
 
-        // Удаляем съеденную фигуру и создаём эффект осколков.
+        // Убираем побеждённую фигуру из логической карты,
+        // но пока оставляем её видимой на доске.
         val capturedNode = pieceNodes.remove(capturedSquare)
 
         if (capturedNode != null) {
-
-            val capturedColor = capturedPiece?.color
-                ?: if (movingPiece.color == PlayerColor.WHITE) {
-                    PlayerColor.BLACK
-                } else {
-                    PlayerColor.WHITE
-                }
-
-            val capturedCenter = squareCenter(capturedSquare)
-
-            removeChildNode(capturedNode)
-            destroyNodeTree(capturedNode)
-
-            animateCaptureFragments(
-                center = capturedCenter,
-                color = capturedColor,
-                generation = generation
-            )
+            // Временно отслеживаем узел, чтобы корректно удалить
+            // его при сбросе или отмене анимаций.
+            temporaryNodes.add(capturedNode)
         }
 
-        // Сразу обновляем логическое расположение 3D-узла.
+        // Обновляем логическое расположение атакующей фигуры.
         pieceNodes[move.to] = movingNode
 
         // Рокировка: одновременно запускаем перемещение ладьи.
@@ -347,15 +415,9 @@ class ChessBoardNode(
             0f
         }
 
-        animateNodeToSquare(
-            node = movingNode,
-            from = move.from,
-            to = move.to,
-            jumpHeight = jumpHeight,
-            generation = generation
-        ) {
+        // Общая логика, выполняемая после окончания перемещения.
+        val onMoveFinished: () -> Unit = {
 
-            // Превращение запускается после завершения движения пешки.
             if (isPromotion && resultingPiece != null) {
 
                 animatePromotion(
@@ -365,6 +427,35 @@ class ChessBoardNode(
                     generation = generation
                 )
             }
+        }
+
+        // Если действительно было взятие — запускаем сцену атаки.
+        if (capturedNode != null) {
+
+            animateCaptureSequence(
+                node = movingNode,
+                capturedNode = capturedNode,
+                from = move.from,
+                to = move.to,
+                capturedSquare = capturedSquare,
+                movingPiece = movingPiece,
+                capturedPiece = capturedPiece,
+                jumpHeight = jumpHeight,
+                generation = generation,
+                onFinished = onMoveFinished
+            )
+
+        } else {
+
+            // Обычные ходы оставляем без изменений.
+            animateNodeToSquare(
+                node = movingNode,
+                from = move.from,
+                to = move.to,
+                jumpHeight = jumpHeight,
+                generation = generation,
+                onFinished = onMoveFinished
+            )
         }
     }
 
@@ -383,15 +474,35 @@ class ChessBoardNode(
         val start = squareCenter(from)
         val end = squareCenter(to)
 
-        node.position = Position(
-            start.x,
-            SURFACE_Y,
-            start.z
+        animateNodeToPosition(
+            node = node,
+            start = Position(start.x, SURFACE_Y, start.z),
+            end = Position(end.x, SURFACE_Y, end.z),
+            jumpHeight = jumpHeight,
+            generation = generation,
+            duration = 420L,
+            onFinished = onFinished
         )
+    }
+
+    /**
+     * Перемещает фигуру между произвольными координатами доски.
+     */
+    private fun animateNodeToPosition(
+        node: Node,
+        start: Position,
+        end: Position,
+        jumpHeight: Float,
+        generation: Int,
+        duration: Long = 420L,
+        onFinished: () -> Unit = {}
+    ) {
+
+        node.position = start
 
         val animator = ValueAnimator.ofFloat(0f, 1f).apply {
 
-            duration = 420L
+            this.duration = duration
 
             interpolator = AccelerateDecelerateInterpolator()
 
@@ -402,12 +513,14 @@ class ChessBoardNode(
                 val x = start.x + (end.x - start.x) * t
                 val z = start.z + (end.z - start.z) * t
 
-                // Параболическая дуга для прыжка коня.
+                val baseY = start.y + (end.y - start.y) * t
+
+                // Параболическая дуга для прыжка.
                 val yOffset = jumpHeight * 4f * t * (1f - t)
 
                 node.position = Position(
                     x,
-                    SURFACE_Y + yOffset,
+                    baseY + yOffset,
                     z
                 )
             }
@@ -418,14 +531,253 @@ class ChessBoardNode(
             generation = generation
         ) {
 
-            node.position = Position(
-                end.x,
-                SURFACE_Y,
-                end.z
-            )
+            node.position = end
 
             onFinished()
         }
+    }
+
+    /**
+     * Полная последовательность взятия:
+     * поворот -> подход -> Blender-атака -> взятие -> возврат поворота.
+     */
+    private fun animateCaptureSequence(
+        node: Node,
+        capturedNode: Node,
+        from: Square,
+        to: Square,
+        capturedSquare: Square,
+        movingPiece: Piece,
+        capturedPiece: Piece?,
+        jumpHeight: Float,
+        generation: Int,
+        onFinished: () -> Unit
+    ) {
+
+        val fromCenter = squareCenter(from)
+        val targetCenter = squareCenter(capturedSquare)
+        val finalCenter = squareCenter(to)
+
+        // Вектор от атакующей фигуры к цели.
+        val dx = targetCenter.x - fromCenter.x
+        val dz = targetCenter.z - fromCenter.z
+
+        val distance = sqrt(dx * dx + dz * dz)
+            .coerceAtLeast(0.0001f)
+
+        // Останавливаемся за одну клетку до цели.
+        val approachDistance = minOf(
+            BoardDimensions.CELL,
+            distance
+        )
+
+        val approachRatio =
+            ((distance - approachDistance) / distance)
+                .coerceIn(0f, 1f)
+
+        val startPosition = Position(
+            fromCenter.x,
+            SURFACE_Y,
+            fromCenter.z
+        )
+
+        val approachPosition = Position(
+            fromCenter.x + dx * approachRatio,
+            SURFACE_Y,
+            fromCenter.z + dz * approachRatio
+        )
+
+        val finalPosition = Position(
+            finalCenter.x,
+            SURFACE_Y,
+            finalCenter.z
+        )
+
+        // Исходное направление фигур относительно доски:
+        // белые смотрят в сторону -Z, чёрные — в сторону +Z.
+        val baseYaw = when (movingPiece.color) {
+            PlayerColor.WHITE -> 0f
+            PlayerColor.BLACK -> 180f
+        }
+
+        // Вычисляем направление от атакующей фигуры к противнику.
+        val targetYaw = Math.toDegrees(
+            atan2(-dx.toDouble(), -dz.toDouble())
+        ).toFloat()
+
+        val turnDelta = shortestAngleDelta(
+            targetYaw - baseYaw
+        )
+
+        val attackYaw = baseYaw + turnDelta
+
+        // Шаг 1. Поворачиваем атакующую фигуру.
+        val approach = {
+
+            // Шаг 2. Подходим к противнику.
+            animateNodeToPosition(
+                node = node,
+                start = startPosition,
+                end = approachPosition,
+                jumpHeight = jumpHeight,
+                generation = generation,
+                duration = 260L
+            ) {
+
+                // Шаг 3. Запускаем Blender-анимацию атаки.
+                val attackDuration =
+                    (node as? PieceAttackAnimation)
+                        ?.playAttackAnimation() ?: 0L
+
+                val afterAttack = {
+
+                    if (generation == animationGeneration) {
+
+                        // Убираем побеждённую фигуру.
+                        removeTemporaryNode(capturedNode)
+
+                        val capturedColor = capturedPiece?.color
+                            ?: if (movingPiece.color == PlayerColor.WHITE) {
+                                PlayerColor.BLACK
+                            } else {
+                                PlayerColor.WHITE
+                            }
+
+                        // Эффект разрушения побеждённой фигуры.
+                        animateCaptureFragments(
+                            center = targetCenter,
+                            color = capturedColor,
+                            generation = generation
+                        )
+
+                        // Шаг 4. Атакующая фигура занимает клетку противника.
+                        animateNodeToPosition(
+                            node = node,
+                            start = approachPosition,
+                            end = finalPosition,
+                            jumpHeight = 0f,
+                            generation = generation,
+                            duration = 240L
+                        ) {
+
+                            // Шаг 5. Возвращаем исходное направление.
+                            if (abs(turnDelta) > 1f) {
+
+                                animateNodeRotation(
+                                    node = node,
+                                    fromYaw = attackYaw,
+                                    toYaw = baseYaw,
+                                    generation = generation,
+                                    duration = 180L,
+                                    onFinished = onFinished
+                                )
+
+                            } else {
+
+                                node.rotation = Rotation(y = baseYaw)
+                                onFinished()
+                            }
+                        }
+                    }
+                }
+
+                // Удерживаем isAnimating активным на всё время
+                // воспроизведения Blender-анимации.
+                if (attackDuration > 0L) {
+
+                    val waitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = attackDuration
+                    }
+
+                    startTrackedAnimation(
+                        animator = waitAnimator,
+                        generation = generation,
+                        onFinished = afterAttack
+                    )
+
+                } else {
+
+                    // Если GLB не содержит анимации,
+                    // всё равно корректно завершаем взятие.
+                    afterAttack()
+                }
+            }
+        }
+
+        if (abs(turnDelta) > 1f) {
+
+            animateNodeRotation(
+                node = node,
+                fromYaw = baseYaw,
+                toYaw = attackYaw,
+                generation = generation,
+                duration = 180L,
+                onFinished = approach
+            )
+
+        } else {
+
+            approach()
+        }
+    }
+
+    /**
+     * Плавно поворачивает фигуру вокруг вертикальной оси.
+     */
+    private fun animateNodeRotation(
+        node: Node,
+        fromYaw: Float,
+        toYaw: Float,
+        generation: Int,
+        duration: Long = 180L,
+        onFinished: () -> Unit = {}
+    ) {
+
+        val delta = shortestAngleDelta(toYaw - fromYaw)
+
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+
+            this.duration = duration
+
+            interpolator = AccelerateDecelerateInterpolator()
+
+            addUpdateListener {
+
+                val t = it.animatedValue as Float
+
+                node.rotation = Rotation(
+                    y = fromYaw + delta * t
+                )
+            }
+        }
+
+        startTrackedAnimation(
+            animator = animator,
+            generation = generation
+        ) {
+
+            node.rotation = Rotation(y = toYaw)
+
+            onFinished()
+        }
+    }
+
+    /**
+     * Выбирает кратчайший угол поворота.
+     */
+    private fun shortestAngleDelta(angle: Float): Float {
+
+        var result = angle % 360f
+
+        if (result > 180f) {
+            result -= 360f
+        }
+
+        if (result < -180f) {
+            result += 360f
+        }
+
+        return result
     }
 
     /**
@@ -686,11 +1038,13 @@ class ChessBoardNode(
 
             removeTemporaryNode(flash)
 
-            // Создаём новую фигуру.
+            // Создаём новую фигуру из GLB-модели.
             val promotedNode = PieceFactory.create(
-                boardEngine,
-                promotedPiece,
-                boardMaterials
+                engine = boardEngine,
+                piece = promotedPiece,
+                mats = boardMaterials,
+                modelLoader = modelLoader,
+                coroutineScope = coroutineScope
             )
 
             promotedNode.position = Position(
@@ -844,6 +1198,37 @@ class ChessBoardNode(
         }
 
         node.destroy()
+    }
+
+    override fun destroy() {
+
+        if (isDestroyed) return
+
+        isDestroyed = true
+
+        // Останавливаем незавершённую загрузку доски.
+        boardLoadJob?.cancel()
+        boardLoadJob = null
+
+        // Уничтожаем дочерние узлы.
+        childNodes.toList().forEach { child ->
+
+            removeChildNode(child)
+
+            destroyNodeTree(child)
+        }
+
+        // Освобождаем ресурсы GLB-модели.
+        boardModelNode?.let { loadedModel ->
+
+            runCatching {
+                modelLoader.destroyModel(loadedModel.model)
+            }
+        }
+
+        boardModelNode = null
+
+        super.destroy()
     }
 
     companion object {

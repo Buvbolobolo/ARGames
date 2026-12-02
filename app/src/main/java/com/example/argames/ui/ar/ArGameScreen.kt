@@ -35,10 +35,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.argames.ar.ChessBoardNode
+import com.example.argames.ar.GameOverUiController
+import com.example.argames.ar.GameOverUiAction
+import com.example.argames.ar.GameOverUiResult
 import com.example.argames.ar.PlacementController
 import com.example.argames.ar.PlacementIndicator
 import com.example.argames.ar.PlacementResult
@@ -83,6 +85,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.ui.unit.sp
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.text.style.TextAlign
 
 /** Данные, которые читаются из потока AR-кадров и из UI, поэтому хранятся вне состояния Compose. */
 private class ArHolder {
@@ -98,6 +105,9 @@ private class ArHolder {
     var anchor: Anchor? = null
     var anchorNode: AnchorNode? = null
     var animator: ValueAnimator? = null
+
+    // Контроллер трёхмерного интерфейса завершения партии.
+    var gameOverUiController: GameOverUiController? = null
 
 }
 
@@ -251,6 +261,11 @@ fun ArGameScreen(
         mutableStateOf<String?>(null)
     }
 
+    // Текущий результат завершённой партии.
+    var gameOverResult by remember {
+        mutableStateOf<GameOverUiResult?>(null)
+    }
+
     // Список легальных ходов выбранной фигуры.
     var selectedLegalMoves by remember {
         mutableStateOf<List<ChessMove>>(emptyList())
@@ -269,7 +284,7 @@ fun ArGameScreen(
             stockfishReady = true
             stockfishError = null
 
-            gameStatusText = "Stockfish готов. Ход белых"
+            gameStatusText = "Ход: белых"
 
         } catch (error: CancellationException) {
 
@@ -306,12 +321,26 @@ fun ArGameScreen(
             // ШАХ И МАТ.
             gameState.isCheckmate -> {
 
-                val winner = if (
+                // При мате ход переходит проигравшей стороне.
+                val winnerColor = if (
                     gameState.sideToMove == PlayerColor.WHITE
                 ) {
-                    "чёрные"
+                    PlayerColor.BLACK
                 } else {
+                    PlayerColor.WHITE
+                }
+
+                val winner = if (winnerColor == PlayerColor.WHITE) {
                     "белые"
+                } else {
+                    "чёрные"
+                }
+
+                // Сравниваем победителя с цветом игрока.
+                gameOverResult = if (winnerColor == playerColor) {
+                    GameOverUiResult.VICTORY
+                } else {
+                    GameOverUiResult.DEFEAT
                 }
 
                 gameOverMessage = "Мат! Победили $winner."
@@ -323,6 +352,8 @@ fun ArGameScreen(
 
             // ПАТ.
             gameState.isStalemate -> {
+
+                gameOverResult = GameOverUiResult.DRAW
 
                 gameOverMessage =
                     "Пат! Партия закончилась вничью."
@@ -336,6 +367,8 @@ fun ArGameScreen(
             // ДРУГИЕ ВИДЫ НИЧЬЕЙ.
             gameState.isDraw -> {
 
+                gameOverResult = GameOverUiResult.DRAW
+
                 gameOverMessage =
                     "Партия закончилась вничью."
 
@@ -348,18 +381,77 @@ fun ArGameScreen(
             // ПАРТИЯ ПРОДОЛЖАЕТСЯ.
             else -> {
 
-                gameStatusText = if (gameState.isCheck) {
-                    "Шах! Ход: ${gameState.sideToMove.title}"
-                } else {
-                    "Ход: ${gameState.sideToMove.title}"
-                }
+                gameOverResult = null
 
+                gameStatusText = "Ход: ${gameState.sideToMove.title}"
                 touchMessage = gameStatusText
 
                 return false
             }
         }
     }
+
+
+// Показываем 3D-интерфейс после завершения партии.
+    LaunchedEffect(gameOverResult, gameGeneration) {
+
+        val result = gameOverResult ?: return@LaunchedEffect
+
+        val board = holder.boardNode ?: return@LaunchedEffect
+        val currentGeneration = gameGeneration
+
+        // Ждём окончания анимации, но не бесконечно.
+        var waitTime = 0L
+        val maxWaitTime = 2500L
+
+        while (
+            board.isAnimating &&
+            !holder.disposed &&
+            currentGeneration == gameGeneration &&
+            holder.boardNode === board &&
+            waitTime < maxWaitTime
+        ) {
+            delay(30L)
+            waitTime += 30L
+        }
+
+        // Проверяем, что партия всё ещё завершена
+        // и доска не была удалена или сброшена.
+        if (
+            holder.disposed ||
+            !holder.placed ||
+            currentGeneration != gameGeneration ||
+            holder.boardNode !== board ||
+            gameOverResult != result
+        ) {
+            return@LaunchedEffect
+        }
+
+        if (board.isAnimating) {
+            android.util.Log.w(
+                "GameOverUI",
+                "Истекло время ожидания анимации. Показываем интерфейс принудительно."
+            )
+        }
+
+        val uiController = holder.gameOverUiController
+
+        if (uiController == null) {
+            android.util.Log.e(
+                "GameOverUI",
+                "Контроллер интерфейса завершения партии отсутствует!"
+            )
+            return@LaunchedEffect
+        }
+
+        android.util.Log.i(
+            "GameOverUI",
+            "Партия завершена: $result. Запускаем отображение интерфейса."
+        )
+
+        uiController.show(result)
+    }
+
 
     /**
      * Определяет съеденную фигуру.
@@ -416,7 +508,6 @@ fun ArGameScreen(
         computerJob?.cancel()
 
         isComputerThinking = true
-        gameStatusText = "Компьютер думает..."
         touchMessage = "Stockfish рассчитывает ход..."
 
         computerJob = coroutineScope.launch {
@@ -531,8 +622,6 @@ fun ArGameScreen(
                     !holder.disposed
                 ) {
 
-                    gameStatusText = "Ошибка Stockfish"
-
                     touchMessage =
                         "Не удалось выполнить ход компьютера: ${error.message}"
 
@@ -579,6 +668,10 @@ fun ArGameScreen(
 
             holder.animator?.cancel()
             holder.animator = null
+
+            // Удаляем 3D-интерфейс и освобождаем его модели.
+            holder.gameOverUiController?.clear()
+            holder.gameOverUiController = null
 
             // Останавливаем анимации фигур и очищаем осколки.
             holder.boardNode?.cancelAnimations()
@@ -629,6 +722,19 @@ fun ArGameScreen(
             val board = ChessBoardNode(
                 eng = engine,
                 materialLoader = materialLoader,
+                modelLoader = modelLoader,
+                coroutineScope = coroutineScope,
+                flipForBlack = playerColor == PlayerColor.BLACK
+            )
+
+            // Создаём контроллер интерфейса завершения партии.
+            holder.gameOverUiController?.clear()
+
+            holder.gameOverUiController = GameOverUiController(
+                engine = engine,
+                modelLoader = modelLoader,
+                coroutineScope = coroutineScope,
+                parentNode = board,
                 flipForBlack = playerColor == PlayerColor.BLACK
             )
 
@@ -642,7 +748,8 @@ fun ArGameScreen(
             tappedSquare = null
 
             gameOverMessage = null
-            gameStatusText = "Ход белых"
+            gameOverResult = null
+            gameStatusText = "Ход: белых"
 
             touchMessage = "Коснитесь фигуры, чтобы увидеть её легальные ходы"
 
@@ -699,6 +806,9 @@ fun ArGameScreen(
 
         if (holder.disposed || !holder.placed) return
 
+        // Удаляем предыдущую плашку и кнопки.
+        holder.gameOverUiController?.clear()
+
         // Отменяем возможный расчёт предыдущей партии.
         gameGeneration++
 
@@ -721,7 +831,8 @@ fun ArGameScreen(
 
         // Сбрасываем результат предыдущей партии.
         gameOverMessage = null
-        gameStatusText = "Ход белых"
+        gameOverResult = null
+        gameStatusText = "Ход: белых"
 
         touchMessage = "Новая партия! Ход белых."
 
@@ -747,6 +858,10 @@ fun ArGameScreen(
         holder.animator?.cancel()
         holder.animator = null
 
+        // Удаляем интерфейс завершения партии.
+        holder.gameOverUiController?.clear()
+        holder.gameOverUiController = null
+
         // Сбрасываем подсветку и состояние шахматной партии.
         holder.boardNode?.cancelAnimations()
         holder.boardNode?.clearLegalMoveHighlights()
@@ -759,6 +874,7 @@ fun ArGameScreen(
         tappedSquare = null
 
         gameOverMessage = null
+        gameOverResult = null
         gameStatusText = "Ход белых"
 
         touchMessage = "Коснитесь клетки доски"
@@ -800,12 +916,43 @@ fun ArGameScreen(
                 config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                 config.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
             },
-            onTouchEvent = { event, _ ->
+            onTouchEvent = { event, hitResult ->
 
                 if (!holder.placed || holder.disposed) {
+
                     false
+
                 } else if (gameOverMessage != null) {
+
+                    // Во время завершённой партии принимаем нажатия
+                    // только по 3D-кнопкам.
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+
+                        val action = holder.gameOverUiController
+                            ?.actionFor(hitResult?.node)
+
+                        when (action) {
+
+                            GameOverUiAction.REPLAY -> {
+
+                                // Запускаем новую партию.
+                                restartGame()
+                            }
+
+                            GameOverUiAction.MENU -> {
+
+                                // Возвращаемся в главное меню.
+                                isExiting = true
+                            }
+
+                            null -> {
+                                // Касание не попало ни в одну кнопку.
+                            }
+                        }
+                    }
+
                     true
+
                 } else if (
                     isComputerThinking ||
                     holder.boardNode?.isAnimating == true
@@ -1072,144 +1219,75 @@ fun ArGameScreen(
             )
         }
 
-        // Верхняя панель
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top
-        ) {
-            Text(
-                text = if (placed) {
-                    "Против Stockfish · $gameStatusText"
-                } else {
-                    "Режим: против компьютера"
-                },
-                color = Color.White,
-                modifier = Modifier
-                    .background(
-                        Color(0x99000000),
-                        RoundedCornerShape(8.dp)
-                    )
-                    .padding(
-                        horizontal = 10.dp,
-                        vertical = 6.dp
-                    )
-            )
-            Button(
-                onClick = { isExiting = true },
-                enabled = !isExiting // Блокируем повторные нажатия во время выхода
-            ) {
-                Text("В меню")
-            }
-        }
+        if (gameOverMessage == null) {
 
-        // Нижняя панель
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            if (!placed) {
-                Text(
-                    text = if (stockfishReady) {
-                        status.message
-                    } else {
-                        stockfishError ?: "Подготовка Stockfish..."
-                    },
-                    color = Color.White,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .background(
-                            if (status.valid) Color(0xDD1565C0) else Color(0xDDB71C1C),
-                            RoundedCornerShape(12.dp)
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
-                )
-                Button(
-                    onClick = { placeBoard() },
-                    enabled = status.valid && stockfishReady,
-                    modifier = Modifier.padding(top = 12.dp)
-                ) { Text("Разместить доску") }
-            } else {
-                Text(
-                    text = tappedSquare?.let { square ->
-                        "$touchMessage\nКлетка: ${'a' + square.file}${square.rank + 1}"
-                    } ?: touchMessage,
-                    color = Color.White,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .background(
-                            Color(0xDD1565C0),
-                            RoundedCornerShape(12.dp)
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
-                )
-                Button(
-                    onClick = { resetBoard() },
-                    modifier = Modifier.padding(top = 12.dp)
-                ) { Text("Переставить доску") }
-            }
-        }
-
-        // Экран окончания шахматной партии.
-        if (gameOverMessage != null) {
-
+            // Верхняя панель.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xAA000000)),
-                contentAlignment = Alignment.Center
+                    .statusBarsPadding()
+                    .padding(12.dp)
             ) {
-
-                Column(
-                    modifier = Modifier
-                        .padding(24.dp)
-                        .background(
-                            Color(0xFF252525),
-                            RoundedCornerShape(20.dp)
-                        )
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-
+                // Статус всегда закреплён в левом верхнем углу.
+                if (placed && gameOverMessage == null) {
                     Text(
-                        text = "Партия завершена",
-                        color = Color.White
-                    )
-
-                    Text(
-                        text = gameOverMessage!!,
-                        color = Color(0xFFFFD54F),
-                        modifier = Modifier.padding(
-                            top = 16.dp,
-                            bottom = 24.dp
-                        )
-                    )
-
-                    Button(
-                        onClick = {
-                            restartGame()
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Сыграть ещё раз")
-                    }
-
-                    Button(
-                        onClick = {
-                            isExiting = true
-                        },
+                        text = gameStatusText,
+                        color = Color.White,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
+                            .align(Alignment.TopStart)
+                            .background(
+                                Color(0x99000000),
+                                RoundedCornerShape(8.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+
+                // Кнопка всегда закреплена справа сверху.
+                Button(
+                    onClick = { isExiting = true },
+                    enabled = !isExiting,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(52.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text("В меню")
+                        Text(
+                            text = "⌂",
+                            fontSize = 24.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+        if (gameOverMessage == null) {
+
+            // Нижняя панель — только необходимые кнопки.
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (!placed) {
+                    Button(
+                        onClick = { placeBoard() },
+                        enabled = status.valid && stockfishReady
+                    ) {
+                        Text("Разместить доску")
+                    }
+                } else {
+                    Button(
+                        onClick = { resetBoard() }
+                    ) {
+                        Text("Переставить доску")
                     }
                 }
             }
